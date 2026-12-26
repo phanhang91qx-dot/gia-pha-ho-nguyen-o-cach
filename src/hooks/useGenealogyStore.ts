@@ -460,6 +460,39 @@ export function useGenealogyStore() {
     return () => sub.subscription.unsubscribe();
   }, []);
 
+  // Đăng nhập sau khi trang đã mở: lượt tải đầu chạy với quyền Khách nên
+  // member_media/member_stories bị RLS chặn và mục ảnh bị ẩn. Có quyền
+  // Admin/Thành viên thì tải lại hai bảng này, không bắt người dùng F5.
+  useEffect(() => {
+    if (!supabase || role === 'guest') return;
+    let cancelled = false;
+    void (async () => {
+      const [mediaRes, storiesRes] = await Promise.all([
+        supabase.from('member_media').select('*').order('created_at', { ascending: true }).limit(5000),
+        supabase.from('member_stories').select('*').order('created_at', { ascending: true }).limit(5000),
+      ]);
+      if (cancelled) return;
+      if (!mediaRes.error && mediaRes.data) {
+        setMedia(await resolveMediaUrls(mediaRes.data.map(normalizeMediaRow)));
+        if (!cancelled) setMediaAvailable(true);
+      }
+      if (!storiesRes.error && storiesRes.data) {
+        const resolvedStories = await Promise.all(
+          storiesRes.data
+            .map(normalizeStoryRow)
+            .map(async (r) => ({ ...r, audio_url: r.audio_url ? await signedMediaUrl(r.audio_url) : r.audio_url })),
+        );
+        if (!cancelled) {
+          setStories(resolvedStories);
+          setStoriesAvailable(true);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [role]);
+
   // Local persistence + cross-tab sync when running without Supabase .env
   const persistLocal = useCallback(
     (nextMembers?: Member[], nextRequests?: PendingRequest[], nextSettings?: AppSettings) => {
@@ -2610,9 +2643,12 @@ export function useGenealogyStore() {
         throw new Error(`Không lưu được ảnh đại diện: ${error.message}`);
       }
       const oldAvatars = media.filter((x) => x.member_id === memberId && x.kind === 'avatar');
+      // DB lưu đường dẫn trong bucket riêng tư; phải ký link trước khi hiện,
+      // nếu không ảnh vỡ ngay sau khi tải (chỉ đúng lại sau khi F5).
+      const [resolvedAvatar] = await resolveMediaUrls([normalizeMediaRow(data)]);
       setMedia((prev) => [
         ...prev.filter((x) => !(x.member_id === memberId && x.kind === 'avatar')),
-        normalizeMediaRow(data),
+        resolvedAvatar,
       ]);
       for (const old of oldAvatars) {
         await sb.from('member_media').delete().eq('id', old.id);
